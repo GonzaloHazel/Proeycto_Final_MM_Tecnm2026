@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="utf-8">
+    <title>Regresión lineal en WebGPU</title>
+</head>
+
+<body>
+    <button id="run">Ejecutar benchmark</button>
+    <button id="csv" disabled>Descargar CSV</button>
+    <pre id="log"></pre>
+
+    <script type="module">
+        // ============================================================
+        // Configuración común (debe coincidir con Python)
+        // ============================================================
+        const MAQUINA = "Laptop i7-6600U";
+        const ALPHA = 0.1, EPOCHS = 200, REPS = 5;
+        const WG = 256;                       // hilos por workgroup (reducción y residual)
+        const logEl = document.getElementById("log");
+        const log = (s) => { logEl.textContent += s + "\n"; console.log(s); };
+
+        // ============================================================
+        // Shaders WGSL
+        // ============================================================
+        const WGSL = /* wgsl */ `
+struct Params { n: u32, d: u32, alpha: f32, pad: u32 };
+
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> X: array<f32>;            // N x D, fila por fila
+@group(0) @binding(2) var<storage, read> y: array<f32>;            // N
+@group(0) @binding(3) var<storage, read_write> theta: array<f32>;  // D pesos + 1 sesgo
+@group(0) @binding(4) var<storage, read_write> err: array<f32>;    // N residuales
+@group(0) @binding(5) var<storage, read_write> grad: array<f32>;   // D + 1
+
+// Kernel 1: un hilo por fila -> err[i] = X[i,:] . w + b - y[i]
+@compute @workgroup_size(${WG})
+fn residual(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= P.n) { return; }
+  var acc = theta[P.d];
+  let base = i * P.d;
+  for (var j = 0u; j < P.d; j++) {
+    acc += X[base + j] * theta[j];
+  }
+  err[i] = acc - y[i];
+}
+
+// Kernel 2: un workgroup por parámetro j (j == d es el sesgo).
+// Reducción en memoria compartida: grad[j] = (1/m) * sum_i X[i,j] * err[i]
+var<workgroup> scratch: array<f32, ${WG}>;
+
+@compute @workgroup_size(${WG})
+fn gradient(@builtin(workgroup_id) wid: vec3<u32>,
+            @builtin(local_invocation_id) lid: vec3<u32>) {
+  let j = wid.x;
+  var acc = 0.0;
+  var i = lid.x;
+  while (i < P.n) {
+    var xv = 1.0;                       // para el sesgo, la "característica" vale 1
+    if (j < P.d) { xv = X[i * P.d + j]; }
+    acc += xv * err[i];
+    i += ${WG}u;
+  }
+  scratch[lid.x] = acc;
+  workgroupBarrier();
+
+  for (var s = ${WG / 2}u; s > 0u; s >>= 1u) {
+    if (lid.x < s) { scratch[lid.x] += scratch[lid.x + s]; }
+    workgroupBarrier();
+  }
+  if (lid.x == 0u) { grad[j] = scratch[0] / f32(P.n); }
+}
+
+// Kernel 3: theta := theta - alpha * grad
+@compute @workgroup_size(128)
+fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let j = gid.x;
+  if (j <= P.d) { theta[j] = theta[j] - P.alpha * grad[j]; }
+}
+`;
+
+        // ============================================================
+        // Utilidades
+        // ============================================================
+        const mediana = (a) => {
+            const s = [...a].sort((p, q) => p - q), m = s.length >> 1;
+            return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+        };
+        const desv = (a) => {
+            const mu = a.reduce((p, q) => p + q, 0) / a.length;
+            return Math.sqrt(a.reduce((p, q) => p + (q - mu) ** 2, 0) / a.length);
+        };
+
+        async function cargarDataset(N, D) {
+            const pre = `datos/sint_N${N}_D${D}`;
+            const [bx, by] = await Promise.all([
+                fetch(pre + "_X.bin").then(r => r.arrayBuffer()),
+                fetch(pre + "_y.bin").then(r => r.arrayBuffer()),
+            ]);
+            return { X: new Float32Array(bx), y: new Float32Array(by) };
+        }
+
+        // ============================================================
+        // Inicialización y compilación (se mide aparte: "warm-up" de shaders)
+        // ============================================================
+        async function initGPU() {
+            if (!navigator.gpu) throw new Error("WebGPU no está disponible en este navegador");
+            const adapter = await navigator.gpu.requestAdapter();
+            log(`Adaptador: ${adapter.info.vendor} ${adapter.info.architecture}`);
+            const device = await adapter.requestDevice({
+                requiredLimits: {
+                    maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+                    maxBufferSize: adapter.limits.maxBufferSize,
+                },
+            });
+            device.lost.then(i => log("Dispositivo perdido: " + i.message));
+            device.addEventListener("uncapturederror", e => log("Error WebGPU: " + e.error.message));
+            return device;
+        }
+
+        async function compilar(device) {
+            const t0 = performance.now();
+            const module = device.createShaderModule({ code: WGSL });
+            const info = await module.getCompilationInfo();
+            for (const m of info.messages) log(`WGSL ${m.type} (línea ${m.lineNum}): ${m.message}`);
+
+            const C = GPUShaderStage.COMPUTE;
+            const bgl = device.createBindGroupLayout({
+                entries: [
+                    { binding: 0, visibility: C, buffer: { type: "uniform" } },
+                    { binding: 1, visibility: C, buffer: { type: "read-only-storage" } },
+                    { binding: 2, visibility: C, buffer: { type: "read-only-storage" } },
+                    { binding: 3, visibility: C, buffer: { type: "storage" } },
+                    { binding: 4, visibility: C, buffer: { type: "storage" } },
+                    { binding: 5, visibility: C, buffer: { type: "storage" } },
+                ]
+            });
+            const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+            const mk = (entryPoint) => device.createComputePipelineAsync({ layout, compute: { module, entryPoint } });
+            const [residual, gradient, update] = await Promise.all([mk("residual"), mk("gradient"), mk("update")]);
+            return { bgl, residual, gradient, update, compile_ms: performance.now() - t0 };
+        }
+
+        // ============================================================
+        // Entrenamiento de un dataset
+        // ============================================================
+        async function entrenar(device, K, X, y, N, D, reps) {
+            const B = GPUBufferUsage;
+
+            // 1) Transferencia CPU -> GPU (con sincronización)
+            let t0 = performance.now();
+            const bufP = device.createBuffer({ size: 16, usage: B.UNIFORM | B.COPY_DST });
+            const bufX = device.createBuffer({ size: X.byteLength, usage: B.STORAGE | B.COPY_DST });
+            const bufY = device.createBuffer({ size: y.byteLength, usage: B.STORAGE | B.COPY_DST });
+            const bufTheta = device.createBuffer({ size: (D + 1) * 4, usage: B.STORAGE | B.COPY_DST });
+            const bufErr = device.createBuffer({ size: N * 4, usage: B.STORAGE | B.COPY_SRC });
+            const bufGrad = device.createBuffer({ size: (D + 1) * 4, usage: B.STORAGE });
+
+            const u = new DataView(new ArrayBuffer(16));
+            u.setUint32(0, N, true); u.setUint32(4, D, true); u.setFloat32(8, ALPHA, true);
+            device.queue.writeBuffer(bufP, 0, u.buffer);
+            device.queue.writeBuffer(bufX, 0, X);
+            device.queue.writeBuffer(bufY, 0, y);
+            device.queue.submit([]);
+            await device.queue.onSubmittedWorkDone();
+            const transfer_ms = performance.now() - t0;
+
+            const bg = device.createBindGroup({
+                layout: K.bgl,
+                entries: [bufP, bufX, bufY, bufTheta, bufErr, bufGrad].map((buffer, i) => ({ binding: i, resource: { buffer } }))
+            });
+            const wgRows = Math.ceil(N / WG), wgUpd = Math.ceil((D + 1) / 128);
+            const ceros = new Float32Array(D + 1);
+
+            // Una época = 3 dispatches en un solo pass
+            const encodeEpoca = (enc) => {
+                const pass = enc.beginComputePass();
+                pass.setBindGroup(0, bg);
+                pass.setPipeline(K.residual); pass.dispatchWorkgroups(wgRows);
+                pass.setPipeline(K.gradient); pass.dispatchWorkgroups(D + 1);
+                pass.setPipeline(K.update); pass.dispatchWorkgroups(wgUpd);
+                pass.end();
+            };
+            const epoca = async () => {
+                const enc = device.createCommandEncoder();
+                encodeEpoca(enc);
+                device.queue.submit([enc.finish()]);
+                await device.queue.onSubmittedWorkDone();
+            };
+
+            // 2) Warm-up: primera época
+            t0 = performance.now();
+            await epoca();
+            const warmup_ms = performance.now() - t0;
+
+            // 3) Repeticiones: cada una reinicia theta y mide EPOCHS épocas sincronizadas.
+            //    Se promedia por bloque (el reloj del navegador tiene resolución gruesa).
+            const porEpoca = [];
+            for (let r = 0; r < reps; r++) {
+                device.queue.writeBuffer(bufTheta, 0, ceros);
+                device.queue.submit([]);
+                await device.queue.onSubmittedWorkDone();
+                t0 = performance.now();
+                for (let e = 0; e < EPOCHS; e++) await epoca();
+                porEpoca.push((performance.now() - t0) / EPOCHS);
+            }
+
+            // 4) Métricas finales con los parámetros de la última repetición
+            const enc = device.createCommandEncoder();
+            const pass = enc.beginComputePass();
+            pass.setBindGroup(0, bg); pass.setPipeline(K.residual); pass.dispatchWorkgroups(wgRows);
+            pass.end();
+            const staging = device.createBuffer({ size: N * 4, usage: B.MAP_READ | B.COPY_DST });
+            enc.copyBufferToBuffer(bufErr, 0, staging, 0, N * 4);
+            device.queue.submit([enc.finish()]);
+            await staging.mapAsync(GPUMapMode.READ);
+            const e = new Float32Array(staging.getMappedRange());
+            let sse = 0, ym = 0;
+            for (let i = 0; i < N; i++) { sse += e[i] * e[i]; ym += y[i]; }
+            ym /= N;
+            let sst = 0;
+            for (let i = 0; i < N; i++) sst += (y[i] - ym) ** 2;
+            staging.unmap();
+
+            [bufP, bufX, bufY, bufTheta, bufErr, bufGrad, staging].forEach(b => b.destroy());
+            return {
+                transfer_ms, warmup_ms, ms_epoca: mediana(porEpoca), ms_epoca_std: desv(porEpoca),
+                mse: sse / N, r2: 1 - sse / sst
+            };
+        }
+
+        // ============================================================
+        // Programa principal
+        // ============================================================
+        const resultados = [];
+
+        async function main() {
+            const device = await initGPU();
+            const K = await compilar(device);
+            log(`Compilación de shaders (3 pipelines): ${K.compile_ms.toFixed(1)} ms`);
+
+            // Configuraciones: igual que en Python
+            const configs = [[1e3, 10], [1e4, 10], [1e5, 2], [1e5, 10], [1e5, 50], [1e5, 100], [1e6, 10]];
+
+            // Calentamiento global (resultado descartado)
+            const w = await cargarDataset(1e3, 10);
+            await entrenar(device, K, w.X, w.y, 1e3, 10, 1);
+
+            for (const [N, D] of configs) {
+                const { X, y } = await cargarDataset(N, D);
+                const r = await entrenar(device, K, X, y, N, D, REPS);
+                resultados.push({ maquina: MAQUINA, plataforma: "WebGPU", N, D, ...r, compile_ms: K.compile_ms });
+                log(`WebGPU N=${N} D=${D}  transf=${r.transfer_ms.toFixed(2)}  warm=${r.warmup_ms.toFixed(1)}  ` +
+                    `${r.ms_epoca.toFixed(3)} ±${r.ms_epoca_std.toFixed(3)} ms/época  MSE=${r.mse.toFixed(6)}  R²=${r.r2.toFixed(6)}`);
+            }
+            document.getElementById("csv").disabled = false;
+            log("Listo.");
+        }
+
+        document.getElementById("run").onclick = () => main().catch(e => log("ERROR: " + e.message));
+        document.getElementById("csv").onclick = () => {
+            const cols = Object.keys(resultados[0]);
+            const txt = [cols.join(","), ...resultados.map(r => cols.map(c => r[c]).join(","))].join("\n");
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(new Blob([txt], { type: "text/csv" }));
+            a.download = "resultados_webgpu.csv";
+            a.click();
+        };
+    </script>
+</body>
+
+</html>
