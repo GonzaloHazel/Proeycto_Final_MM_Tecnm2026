@@ -207,6 +207,23 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
                 porEpoca.push((performance.now() - t0) / EPOCHS);
             }
 
+            // 3b) Medición por lotes: bloques de LOTE épocas por submit, una espera por bloque
+            const LOTE = 20;   // 200 épocas = 10 submits; mantiene cada submit lejos del límite de ~2 s de Windows
+            const porEpocaLote = [];
+            for (let r = 0; r < reps; r++) {
+                device.queue.writeBuffer(bufTheta, 0, ceros);
+                device.queue.submit([]);
+                await device.queue.onSubmittedWorkDone();
+                t0 = performance.now();
+                for (let k = 0; k < EPOCHS; k += LOTE) {
+                    const encL = device.createCommandEncoder();
+                    for (let e = 0; e < LOTE; e++) encodeEpoca(encL);
+                    device.queue.submit([encL.finish()]);
+                    await device.queue.onSubmittedWorkDone();
+                }
+                porEpocaLote.push((performance.now() - t0) / EPOCHS);
+            }
+
             // 4) Métricas finales con los parámetros de la última repetición
             const enc = device.createCommandEncoder();
             const pass = enc.beginComputePass();
@@ -227,6 +244,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
             [bufP, bufX, bufY, bufTheta, bufErr, bufGrad, staging].forEach(b => b.destroy());
             return {
                 transfer_ms, warmup_ms, ms_epoca: mediana(porEpoca), ms_epoca_std: desv(porEpoca),
+                ms_epoca_lote: mediana(porEpocaLote), ms_epoca_lote_std: desv(porEpocaLote),
                 mse: sse / N, r2: 1 - sse / sst
             };
         }
@@ -254,6 +272,8 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
                 resultados.push({ maquina: MAQUINA, plataforma: "WebGPU", N, D, ...r, compile_ms: K.compile_ms });
                 log(`WebGPU N=${N} D=${D}  transf=${r.transfer_ms.toFixed(2)}  warm=${r.warmup_ms.toFixed(1)}  ` +
                     `${r.ms_epoca.toFixed(3)} ±${r.ms_epoca_std.toFixed(3)} ms/época  MSE=${r.mse.toFixed(6)}  R²=${r.r2.toFixed(6)}`);
+                log(`   por lotes: ${r.ms_epoca_lote.toFixed(3)} ±${r.ms_epoca_lote_std.toFixed(3)} ms/época`);
+
             }
             document.getElementById("csv").disabled = false;
             log("Listo.");
