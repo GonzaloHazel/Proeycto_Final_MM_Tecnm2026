@@ -21,6 +21,7 @@ EPOCHS = 200
 CARPETA_DATOS = "datos"
 MAQUINA = "Laptop i7-6600U"   # cambia a "Colab T4" si corres en Colab
 REPS = 5                      # repeticiones por configuración
+LOTE = 20     # épocas por llamada en el protocolo por lotes (igual que en WebGPU y TF.js)
 
 # Barrido de N (con D=10) y barrido de D (con N=100,000)
 configs = {(n, 10) for n in [10**3, 10**4, 10**5, 10**6]}
@@ -100,7 +101,7 @@ def entrenar_numpy(X, y, alpha=ALPHA, epochs=EPOCHS):
     return w, b, ms
 
 
-def entrenar_tensorflow(X_np, y_np, device, alpha=ALPHA, epochs=EPOCHS):
+def entrenar_tensorflow(X_np, y_np, device, alpha=ALPHA, epochs=EPOCHS, lote=LOTE):
     """Misma regresión lineal con TensorFlow, midiendo cada fase.
 
     Args:
@@ -145,13 +146,31 @@ def entrenar_tensorflow(X_np, y_np, device, alpha=ALPHA, epochs=EPOCHS):
             paso().numpy()                        # espera a que termine cada época
         ms_epoca = (time.perf_counter() - t0) * 1000 / epochs
 
+         # 3b) Por lotes: bloques de `lote` épocas dentro de una sola tf.function
+        @tf.function
+        def bloque():
+            """Ejecuta `lote` épocas sin volver a Python entre una y otra."""
+            for _ in tf.range(lote):
+                paso()
+            return tf.identity(w)
+
+        w.assign(tf.zeros(D))
+        b.assign(0.0)
+        bloque().numpy()                  # trazado del bloque (descartado)
+        w.assign(tf.zeros(D))
+        b.assign(0.0)
+        t0 = time.perf_counter()
+        for _ in range(epochs // lote):
+            bloque().numpy()              # una espera por bloque
+        ms_lote = (time.perf_counter() - t0) * 1000 / epochs
+
         pred = tf.linalg.matvec(X, w) + b
         mse = float(tf.reduce_mean((pred - y) ** 2))
         r2 = float(1 - tf.reduce_sum((y - pred) ** 2) /
                    tf.reduce_sum((y - tf.reduce_mean(y)) ** 2))
 
     return {"transfer_ms": transfer_ms, "warmup_ms": warmup_ms,
-            "ms_epoca": ms_epoca, "mse": mse, "r2": r2}
+            "ms_epoca": ms_epoca,"ms_epoca_lote": ms_lote, "mse": mse, "r2": r2}
 
 
 def agregar(plataforma, meta, corridas):
@@ -163,6 +182,7 @@ def agregar(plataforma, meta, corridas):
         corridas (list[dict]): resultados de cada repetición.
     """
     ms = [c["ms_epoca"] for c in corridas]
+    ml = [c["ms_epoca_lote"] for c in corridas]
     resultados.append({
         "maquina": MAQUINA, "plataforma": plataforma,
         "N": meta["N"], "D": meta["D"],
@@ -170,6 +190,8 @@ def agregar(plataforma, meta, corridas):
         "warmup_ms": float(np.median([c["warmup_ms"] for c in corridas])),
         "ms_epoca": float(np.median(ms)),
         "ms_epoca_std": float(np.std(ms)),
+        "ms_epoca_lote": float(np.median(ml)),
+        "ms_epoca_lote_std": float(np.std(ml)),
         "mse": corridas[0]["mse"], "r2": corridas[0]["r2"],
     })
 
@@ -230,7 +252,8 @@ if __name__ == "__main__":
             w, b, ms = entrenar_numpy(X, y)
             mse, r2 = calcular_metricas(X, y, w, b)
             corridas.append({"transfer_ms": 0.0, "warmup_ms": 0.0,
-                             "ms_epoca": ms, "mse": mse, "r2": r2})
+                             "ms_epoca": ms, "ms_epoca_lote": ms,
+                             "mse": mse, "r2": r2})
         agregar("NumPy CPU", meta, corridas)
 
         for dev in dispositivos:
