@@ -244,7 +244,7 @@ if __name__ == "__main__":
     for dev in dispositivos:
         entrenar_tensorflow(Xw, yw, dev, epochs=5)
 
-    for archivo in sorted(glob.glob(f"{CARPETA_DATOS}/sint_*_meta.json")):
+    for archivo in sorted(glob.glob(f"{CARPETA_DATOS}/*_meta.json")):
         X, y, meta = cargar_dataset(archivo.replace("_meta.json", ""))
 
         corridas = []

@@ -93,8 +93,8 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
             return Math.sqrt(a.reduce((p, q) => p + (q - mu) ** 2, 0) / a.length);
         };
 
-        async function cargarDataset(N, D) {
-            const pre = `datos/sint_N${N}_D${D}`;
+        async function cargarDataset(N, D, tipo = "sint") {
+            const pre = `datos/${tipo}_N${N}_D${D}`;
             const [bx, by] = await Promise.all([
                 fetch(pre + "_X.bin").then(r => r.arrayBuffer()),
                 fetch(pre + "_y.bin").then(r => r.arrayBuffer()),
@@ -278,14 +278,14 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
             log(`Compilación de shaders (3 pipelines): ${K.compile_ms.toFixed(1)} ms`);
 
             // Configuraciones: igual que en Python
-            const configs = [[1e3, 10], [1e4, 10], [1e5, 2], [1e5, 10], [1e5, 50], [1e5, 100], [1e6, 10]];
+            const configs = [[1e3, 10], [1e4, 10], [1e5, 2], [1e5, 10], [1e5, 50], [1e5, 100], [1e6, 10], [20640, 8, "real"]];
 
             // Calentamiento global (resultado descartado)
             const w = await cargarDataset(1e3, 10);
             await entrenar(device, K, w.X, w.y, 1e3, 10, 1);
 
-            for (const [N, D] of configs) {
-                const { X, y } = await cargarDataset(N, D);
+            for (const [N, D, tipo] of configs) {
+                const { X, y } = await cargarDataset(N, D, tipo);
 
                 const { hist, ...r } = await entrenar(device, K, X, y, N, D, REPS);
                 hist.forEach((v, e) => convergencia.push({ plataforma: "WebGPU", N, D, epoca: e + 1, mse: v }));

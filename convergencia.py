@@ -43,7 +43,7 @@ def convergencia_tensorflow(X_np, y_np, alpha=ALPHA, epochs=EPOCHS):
 
 if __name__ == "__main__":
     filas = []
-    for archivo in sorted(glob.glob(f"{CARPETA_DATOS}/sint_*_meta.json")):
+    for archivo in sorted(glob.glob(f"{CARPETA_DATOS}/*_meta.json")):
         X, y, meta = cargar_dataset(archivo.replace("_meta.json", ""))
         for plat, hist in [("NumPy CPU", convergencia_numpy(X, y)),
                            ("TensorFlow CPU", convergencia_tensorflow(X, y))]:
