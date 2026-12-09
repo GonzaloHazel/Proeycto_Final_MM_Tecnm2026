@@ -92,7 +92,21 @@
                 }
                 porLote.push((performance.now() - t0) / EPOCHS);
             }
-
+            // 3c) Convergencia (NO cronometrada): MSE al inicio de cada época
+            const hist = [];
+            reset(); await sync();
+            for (let e = 0; e < EPOCHS; e++) {
+                const mseT = tf.tidy(() => {
+                    const err = X.matMul(w).add(b).sub(y);
+                    const gw = tf.matMul(X, err, true, false).div(N);
+                    const gb = err.mean();
+                    w.assign(w.sub(gw.mul(ALPHA)));
+                    b.assign(b.sub(gb.mul(ALPHA)));
+                    return err.square().mean();
+                });
+                hist.push((await mseT.data())[0]);
+                mseT.dispose();
+            }
             // 4) Métricas finales (parámetros de la última repetición)
             const [sseT, sstT] = tf.tidy(() => {
                 const err = X.matMul(w).add(b).sub(y);
@@ -105,7 +119,7 @@
                 transfer_ms, warmup_ms,
                 ms_epoca: mediana(porEpoca), ms_epoca_std: desv(porEpoca),
                 ms_epoca_lote: mediana(porLote), ms_epoca_lote_std: desv(porLote),
-                mse: sse / N, r2: 1 - sse / sst
+                mse: sse / N, r2: 1 - sse / sst, hist
             };
         }
 
@@ -113,6 +127,7 @@
         // Programa principal
         // ============================================================
         const resultados = [];
+        const convergencia = [];
         const configs = [[1e3, 10], [1e4, 10], [1e5, 2], [1e5, 10], [1e5, 50], [1e5, 100], [1e6, 10]];
 
         async function main() {
@@ -130,7 +145,9 @@
 
                 for (const [N, D] of configs) {
                     const { X, y } = await cargarDataset(N, D);
-                    const r = await entrenar(X, y, N, D, REPS);
+
+                    const { hist, ...r } = await entrenar(X, y, N, D, REPS);
+                    hist.forEach((v, e) => convergencia.push({ plataforma: `TensorFlow.js ${be}`, N, D, epoca: e + 1, mse: v }));
                     resultados.push({ maquina: MAQUINA, plataforma: `TensorFlow.js ${be}`, N, D, ...r });
                     log(`TFJS ${be} N=${N} D=${D}  transf=${r.transfer_ms.toFixed(2)}  warm=${r.warmup_ms.toFixed(1)}  ` +
                         `${r.ms_epoca.toFixed(3)} ±${r.ms_epoca_std.toFixed(3)} ms/época  MSE=${r.mse.toFixed(6)}  R²=${r.r2.toFixed(6)}`);
@@ -142,13 +159,17 @@
         }
 
         document.getElementById("run").onclick = () => main().catch(e => log("ERROR: " + e.message));
-        document.getElementById("csv").onclick = () => {
-            const cols = Object.keys(resultados[0]);
-            const txt = [cols.join(","), ...resultados.map(r => cols.map(c => r[c]).join(","))].join("\n");
+        const descargar = (nombre, filas) => {
+            const cols = Object.keys(filas[0]);
+            const txt = [cols.join(","), ...filas.map(r => cols.map(c => r[c]).join(","))].join("\n");
             const a = document.createElement("a");
             a.href = URL.createObjectURL(new Blob([txt], { type: "text/csv" }));
-            a.download = "resultados_tfjs.csv";
+            a.download = nombre;
             a.click();
+        };
+        document.getElementById("csv").onclick = () => {
+            descargar("resultados_tfjs_v2.csv", resultados);
+            descargar("convergencia_tfjs.csv", convergencia);
         };
     </script>
 </body>

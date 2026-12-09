@@ -223,6 +223,23 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 porEpocaLote.push((performance.now() - t0) / EPOCHS);
             }
+            // 3c) Convergencia (NO cronometrada): MSE al inicio de cada época
+            const hist = [];
+            device.queue.writeBuffer(bufTheta, 0, ceros);
+            const stgC = device.createBuffer({ size: N * 4, usage: B.MAP_READ | B.COPY_DST });
+            for (let k = 0; k < EPOCHS; k++) {
+                await epoca();
+                const encC = device.createCommandEncoder();
+                encC.copyBufferToBuffer(bufErr, 0, stgC, 0, N * 4);
+                device.queue.submit([encC.finish()]);
+                await stgC.mapAsync(GPUMapMode.READ);
+                const ev = new Float32Array(stgC.getMappedRange());
+                let s = 0;
+                for (let i = 0; i < N; i++) s += ev[i] * ev[i];
+                stgC.unmap();
+                hist.push(s / N);
+            }
+            stgC.destroy();
 
             // 4) Métricas finales con los parámetros de la última repetición
             const enc = device.createCommandEncoder();
@@ -245,7 +262,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
             return {
                 transfer_ms, warmup_ms, ms_epoca: mediana(porEpoca), ms_epoca_std: desv(porEpoca),
                 ms_epoca_lote: mediana(porEpocaLote), ms_epoca_lote_std: desv(porEpocaLote),
-                mse: sse / N, r2: 1 - sse / sst
+                mse: sse / N, r2: 1 - sse / sst, hist
             };
         }
 
@@ -253,6 +270,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Programa principal
         // ============================================================
         const resultados = [];
+        const convergencia = [];
 
         async function main() {
             const device = await initGPU();
@@ -268,7 +286,9 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             for (const [N, D] of configs) {
                 const { X, y } = await cargarDataset(N, D);
-                const r = await entrenar(device, K, X, y, N, D, REPS);
+
+                const { hist, ...r } = await entrenar(device, K, X, y, N, D, REPS);
+                hist.forEach((v, e) => convergencia.push({ plataforma: "WebGPU", N, D, epoca: e + 1, mse: v }));
                 resultados.push({ maquina: MAQUINA, plataforma: "WebGPU", N, D, ...r, compile_ms: K.compile_ms });
                 log(`WebGPU N=${N} D=${D}  transf=${r.transfer_ms.toFixed(2)}  warm=${r.warmup_ms.toFixed(1)}  ` +
                     `${r.ms_epoca.toFixed(3)} ±${r.ms_epoca_std.toFixed(3)} ms/época  MSE=${r.mse.toFixed(6)}  R²=${r.r2.toFixed(6)}`);
@@ -280,13 +300,17 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         document.getElementById("run").onclick = () => main().catch(e => log("ERROR: " + e.message));
-        document.getElementById("csv").onclick = () => {
-            const cols = Object.keys(resultados[0]);
-            const txt = [cols.join(","), ...resultados.map(r => cols.map(c => r[c]).join(","))].join("\n");
+        const descargar = (nombre, filas) => {
+            const cols = Object.keys(filas[0]);
+            const txt = [cols.join(","), ...filas.map(r => cols.map(c => r[c]).join(","))].join("\n");
             const a = document.createElement("a");
             a.href = URL.createObjectURL(new Blob([txt], { type: "text/csv" }));
-            a.download = "resultados_webgpu.csv";
+            a.download = nombre;
             a.click();
+        };
+        document.getElementById("csv").onclick = () => {
+            descargar("resultados_webgpu_v3.csv", resultados);
+            descargar("convergencia_webgpu.csv", convergencia);
         };
     </script>
 </body>
