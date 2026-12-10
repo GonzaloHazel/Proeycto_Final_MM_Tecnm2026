@@ -20,7 +20,7 @@
         const WG = 256;                       // hilos por workgroup (reducción y residual)
         const logEl = document.getElementById("log");
         const log = (s) => { logEl.textContent += s + "\n"; console.log(s); };
-
+        const PLATAFORMA = "WebGPU transpuesta";
         // ============================================================
         // Shaders WGSL
         // ============================================================
@@ -40,9 +40,8 @@ fn residual(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   if (i >= P.n) { return; }
   var acc = theta[P.d];
-  let base = i * P.d;
   for (var j = 0u; j < P.d; j++) {
-    acc += X[base + j] * theta[j];
+    acc += X[j * P.n + i] * theta[j];
   }
   err[i] = acc - y[i];
 }
@@ -59,7 +58,7 @@ fn gradient(@builtin(workgroup_id) wid: vec3<u32>,
   var i = lid.x;
   while (i < P.n) {
     var xv = 1.0;                       // para el sesgo, la "característica" vale 1
-    if (j < P.d) { xv = X[i * P.d + j]; }
+    if (j < P.d) { xv = X[j * P.n + i]; }
     acc += xv * err[i];
     i += ${WG}u;
   }
@@ -151,6 +150,8 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             // 1) Transferencia CPU -> GPU (con sincronización)
             let t0 = performance.now();
+            const Xt = new Float32Array(N * D);
+            for (let i = 0; i < N; i++) for (let j = 0; j < D; j++) Xt[j * N + i] = X[i * D + j];
             const bufP = device.createBuffer({ size: 16, usage: B.UNIFORM | B.COPY_DST });
             const bufX = device.createBuffer({ size: X.byteLength, usage: B.STORAGE | B.COPY_DST });
             const bufY = device.createBuffer({ size: y.byteLength, usage: B.STORAGE | B.COPY_DST });
@@ -161,7 +162,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
             const u = new DataView(new ArrayBuffer(16));
             u.setUint32(0, N, true); u.setUint32(4, D, true); u.setFloat32(8, ALPHA, true);
             device.queue.writeBuffer(bufP, 0, u.buffer);
-            device.queue.writeBuffer(bufX, 0, X);
+            device.queue.writeBuffer(bufX, 0, Xt);
             device.queue.writeBuffer(bufY, 0, y);
             device.queue.submit([]);
             await device.queue.onSubmittedWorkDone();
@@ -288,8 +289,8 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
                 const { X, y } = await cargarDataset(N, D, tipo);
 
                 const { hist, ...r } = await entrenar(device, K, X, y, N, D, REPS);
-                hist.forEach((v, e) => convergencia.push({ plataforma: "WebGPU", N, D, epoca: e + 1, mse: v }));
-                resultados.push({ maquina: MAQUINA, plataforma: "WebGPU", N, D, ...r, compile_ms: K.compile_ms });
+                hist.forEach((v, e) => convergencia.push({ plataforma: PLATAFORMA, N, D, epoca: e + 1, mse: v }));
+                resultados.push({ maquina: MAQUINA, plataforma: PLATAFORMA, N, D, ...r, compile_ms: K.compile_ms });
                 log(`WebGPU N=${N} D=${D}  transf=${r.transfer_ms.toFixed(2)}  warm=${r.warmup_ms.toFixed(1)}  ` +
                     `${r.ms_epoca.toFixed(3)} ±${r.ms_epoca_std.toFixed(3)} ms/época  MSE=${r.mse.toFixed(6)}  R²=${r.r2.toFixed(6)}`);
                 log(`   por lotes: ${r.ms_epoca_lote.toFixed(3)} ±${r.ms_epoca_lote_std.toFixed(3)} ms/época`);
@@ -309,8 +310,8 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
             a.click();
         };
         document.getElementById("csv").onclick = () => {
-            descargar("resultados_webgpu_v3.csv", resultados);
-            descargar("convergencia_webgpu.csv", convergencia);
+            descargar(`resultados_${PLATAFORMA.replace(" ", "_")}.csv`, resultados);
+            descargar(`convergencia_${PLATAFORMA.replace(" ", "_")}.csv`, convergencia);
         };
     </script>
 </body>
