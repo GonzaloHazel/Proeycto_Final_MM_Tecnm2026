@@ -1,135 +1,106 @@
 # Regresión lineal vectorizada en WebGPU vs. TensorFlow
 
-## Proyecto final de la Maestría en Inteligencia Artificial
+Proyecto final de la Maestría en Inteligencia Artificial (TecNM, Gustavo A. Madero).
+Implementa descenso de gradiente por lotes completos para regresión lineal en **WebGPU (WGSL)**, sin librerías de aprendizaje automático, y lo compara en la misma máquina contra **TensorFlow.js** (backends WebGPU y WebGL) y contra **NumPy y TensorFlow en CPU** (Python).
 
-Este proyecto compara qué tan rápido se puede entrenar un modelo de **regresión lineal** en distintas plataformas: WebGPU nativo desde el navegador, TensorFlow.js y Python.
+Actualización por época: θ := θ − (α/N) · X̃ᵀ(X̃θ − y), con X̃ = [X, 1].
 
-Las tres implementaciones trabajan bajo las mismas condiciones: usan los mismos conjuntos de datos, comienzan con los mismos valores iniciales y tienen los mismos parámetros de entrenamiento. Así, la comparación de rendimiento es justa.
+## Resultados principales
 
-El entrenamiento se realiza mediante **descenso de gradiente**, un método que ajusta poco a poco los parámetros del modelo para reducir el error de sus predicciones.
+Equipo de pruebas: Intel Core i7-6600U, 16 GB de RAM, Intel HD Graphics 520 (integrada), Windows 10, Edge. Tiempos por época con el protocolo por lotes (ver «Protocolo de medición»).
 
-## Objetivo de la comparación
+- **Precisión:** MSE y R² idénticos en las seis implementaciones y en los ocho conjuntos de datos (MSE = 0.39868 en California Housing).
+- **Frente a TensorFlow.js:** WebGPU nativo (variante transpuesta) es de 2.55× a 8.37× más rápido que su backend WebGPU y de 2.90× a 11.19× más rápido que WebGL.
+- **Frente a CPU:** no se alcanza un punto de quiebre en ningún tamaño probado (aceleración máxima 0.80× contra NumPy y 1.10× contra TensorFlow CPU).
+- **Disposición de memoria:** guardar X transpuesta reduce el tiempo por época 1.37× con D = 50 y 1.41× con D = 100.
 
-Más allá de identificar qué plataforma obtiene el menor tiempo, el propósito es entender cómo influye el tamaño del problema en el rendimiento de cada alternativa.
-
-Una GPU es muy eficiente procesando grandes cantidades de datos en paralelo, pero preparar y transferir la información también cuesta tiempo. Con conjuntos de datos pequeños, ese costo adicional puede hacer que una ejecución en CPU sea competitiva o incluso más rápida. Por eso la comparación considera el tiempo de entrenamiento, la precisión final del modelo y el costo de mover los datos entre la memoria principal y el dispositivo de procesamiento.
-
-### Plataformas que se comparan
-
-| Plataforma | Estado actual |
-|---|---|
-| WebGPU nativo (WGSL, desde el navegador) | Pendiente de implementar (`index.html`) |
-| TensorFlow.js (backend WebGPU/WebGL) | Pendiente de implementar |
-| Python: NumPy y TensorFlow (CPU) | Implementado (`main.py`) |
-
-
+El detalle, las tablas y la discusión están en el artículo (`articulo/`).
 
 ## Requisitos
 
-- Python 3.12 (probado con la versión 3.12.7).
-- Las bibliotecas de `requirements.txt`: NumPy, pandas, Matplotlib y TensorFlow.
-- Para las pruebas con WebGPU, un navegador compatible. Se recomienda una versión reciente de Microsoft Edge o Google Chrome.
+- Python 3.12 (probado con 3.12.7) y las librerías de `requirements.txt`.
+- Un navegador con WebGPU (Microsoft Edge o Google Chrome recientes).
+- Conexión a internet: `datos_reales.py` descarga California Housing y `tfjs.html` carga TensorFlow.js desde un CDN.
 
-## Cómo ejecutar la versión de Python
+## Estructura del repositorio
 
-Desde la carpeta principal del proyecto, en Windows:
+```text
+main.py                 Datos sintéticos + baselines de Python (NumPy, TensorFlow CPU)
+datos_reales.py         Prepara California Housing en el mismo formato binario fp32
+convergencia.py         Curvas de MSE por época de los baselines de Python
+index.html              WebGPU, X transpuesta (D × N)
+index_v1_filas.html     WebGPU, X por filas (N × D)
+tfjs.html               TensorFlow.js (backends WebGPU y WebGL)
+analisis.py             Une los CSV, calcula speedup y punto de quiebre y genera las figuras
+requirements.txt        Dependencias con versiones fijas
+resultados_*.csv        Tiempos medidos (corrida final)
+convergencia_*.csv      MSE por época de cada plataforma
+tabla_*.csv, fig_*.png  Tablas y figuras generadas por analisis.py
+articulo/               Artículo en formato Springer LNCS (Typst y PDF)
+```
 
-```bash
+Los datos (`datos/`) no se suben al repositorio por su tamaño (≈ 100 MB): se regeneran con los pasos de abajo y, por la semilla fija (42), son siempre los mismos.
+
+## Cómo reproducir los experimentos
+
+Todos los comandos se ejecutan desde la carpeta raíz del proyecto (Windows).
+
+**1. Entorno y datos**
+
+```
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
+python datos_reales.py
 python main.py
 ```
 
-Primero se crea un entorno virtual para mantener separadas las dependencias, después se instalan las bibliotecas y se ejecuta el archivo principal.
+`python main.py` genera los datos sintéticos en `datos/`, ejecuta los baselines de Python y escribe `resultados_Laptop_i7-6600U.csv`. Tarda varios minutos (7 conjuntos × 5 repeticiones × 200 épocas). Para una prueba rápida, baja `REPS` en `main.py`.
 
-### ¿Qué hace `main.py`?
+**2. Convergencia de los baselines de Python**
 
-1. **Genera los conjuntos de datos:** crea los datos sintéticos en la carpeta `datos/`, como `float32` y con una semilla fija (`42`), para que las pruebas se repitan con los mismos datos.
-2. **Entrena los modelos:** ejecuta la regresión lineal con NumPy y con TensorFlow.
-3. **Mide los tiempos:** registra cuánto tarda cada implementación.
-4. **Guarda los resultados:** genera un archivo CSV con las mediciones y una gráfica del tiempo por época.
+```
+python convergencia.py
+```
 
-La ejecución completa tarda varios minutos: son 7 conjuntos de datos, con 5 repeticiones y 200 épocas por repetición. Para una prueba rápida, se puede reducir el valor de `REPS` dentro de `main.py`.
+**3. Experimentos en el navegador**
 
-## Conjuntos de datos
+Abre otra terminal en la misma carpeta, con el entorno activado:
 
-Para que la comparación sea controlada, se usan **datos sintéticos**, generados artificialmente para el experimento. Siguen este modelo:
+```
+python -m http.server 8000
+```
 
-$$y = Xw + b + \text{ruido}$$
+En Edge o Chrome abre, uno por uno, y pulsa **Ejecutar benchmark** y luego **Descargar CSV**:
 
-La matriz de entrada sigue una distribución normal estándar:
+- `http://localhost:8000/index_v1_filas.html`
+- `http://localhost:8000/index.html`
+- `http://localhost:8000/tfjs.html`
 
-$$X \sim N(0,1)$$
+Mueve los CSV descargados a la carpeta raíz. Deben llamarse `resultados_WebGPU_filas.csv`, `convergencia_WebGPU_filas.csv`, `resultados_WebGPU_transpuesta.csv`, `convergencia_WebGPU_transpuesta.csv`, `resultados_tfjs_v2.csv` y `convergencia_tfjs.csv`.
 
-El ruido sigue una normal con media 0 y desviación estándar 0.1:
+**4. Análisis**
 
-$$\text{ruido} \sim N(0, 0.1^2)$$
+```
+python analisis.py
+```
 
-Como los datos llevan ruido, el modelo no puede llegar a un error de cero. El **error cuadrático medio (MSE)** mínimo esperado es aproximadamente `0.01`. El MSE mide, en promedio, qué tan alejadas están las predicciones de los valores reales: cuanto menor sea, mejor el ajuste.
-
-Los datos no se incluyen en el repositorio porque ocupan unos 100 MB. `main.py` los genera cuando no existen, y como la semilla es fija, siempre produce los mismos valores.
-
-### Tamaños de los conjuntos de datos
-
-| Tipo de prueba | N (filas) | D (características) |
-|---|---|---|
-| Escala de instancias | 1,000; 10,000; 100,000; 1,000,000 | 10 |
-| Escala de características | 100,000 | 2; 10; 50; 100 |
-
-- **N (filas o instancias):** cuántos ejemplos contiene el conjunto de datos.
-- **D (características):** cuántas variables de entrada tiene cada ejemplo.
-
-La primera prueba aumenta los ejemplos con las características fijas. La segunda mantiene los ejemplos y aumenta las características. Así se observa cómo afecta cada dimensión al tiempo de entrenamiento.
-
-Cada conjunto se guarda en `datos/` con tres archivos:
-
-- `sint_N{N}_D{D}_X.bin`: la matriz de características `X`.
-- `sint_N{N}_D{D}_y.bin`: los valores objetivo `y`.
-- `sint_N{N}_D{D}_meta.json`: los metadatos del conjunto.
-
-Los archivos `.bin` guardan los valores en formato binario `float32`.
+Imprime las tablas de tiempos, el speedup y el punto de quiebre, y genera `tabla_tiempos.csv`, `tabla_speedup_*.csv`, `fig_tiempos.png`, `fig_speedup.png` y `fig_convergencia.png`.
 
 ## Protocolo de medición
 
-Las tres plataformas deben seguir el mismo protocolo. De lo contrario, una podría parecer más rápida solo porque no se mide parte de su trabajo, como la transferencia de datos o la ejecución real en la GPU.
+- **Reglas comunes:** fp32, θ inicial en ceros, α = 0.1, 200 épocas y los mismos archivos de datos en las tres plataformas.
+- **Datos:** sintéticos (y = Xw + b + ruido, ruido ~ N(0, 0.1²)) con N ∈ {10³, 10⁴, 10⁵, 10⁶} y D = 10, y con D ∈ {2, 10, 50, 100} y N = 10⁵; y California Housing (N = 20 640, D = 8), estandarizado.
+- **Tiempo por época:** mediana de 5 repeticiones del bloque completo de 200 épocas dividido entre 200, tras un calentamiento descartado.
+- **Sincronización:** una espera por época y, como protocolo principal, una espera cada 20 épocas (con 200 épocas en un solo envío, Windows reinició la GPU: `DXGI_ERROR_DEVICE_HUNG`).
+- **Aparte:** tiempo de la primera época (warm-up), transferencia al dispositivo y compilación de shaders. La curva de convergencia se mide en una corrida aparte, sin cronómetro.
+- **Punto de quiebre:** el tamaño donde el speedup S = T_ref / T_webgpu cruza 1, interpolado en escala log-log y aceptado solo si S > 1.2 en algún punto.
 
-### Configuración común
+Para que las mediciones sean estables: conecta el cargador, cierra otras aplicaciones y no cambies de pestaña mientras corre el benchmark.
 
-| Parámetro | Valor |
-|---|---|
-| Tipo de dato | `float32` (precisión de 32 bits) |
-| Inicialización de θ | Todos los parámetros comienzan en cero |
-| Tasa de aprendizaje (α) | 0.1 |
-| Número de épocas | 200 |
-| Repeticiones | 5 |
+## Limitaciones
 
-### Qué se mide
+- TensorFlow en Windows nativo solo usa CPU; por eso el baseline de Python es de CPU.
+- Todas las mediciones son de una sola máquina con GPU integrada. No se probó una GPU dedicada.
+- El tiempo de compilación de shaders de WebGPU es de ≈ 5–10 ms con la caché del controlador activa, pero de ≈ 164–172 ms en la primera carga de la página o tras modificar el shader. Los tiempos totales del artículo suponen la caché activa.
 
-- **Tiempo por época:** se mide el bloque completo de 200 épocas y se divide entre 200.
-- **Mediana y desviación estándar:** de las 5 repeticiones se reporta la mediana, que reduce la influencia de ejecuciones inusualmente lentas o rápidas, y la desviación estándar (`ms_epoca_std`), que muestra cuánto varían los tiempos.
-- **Calentamiento (warm-up):** antes de medir, se ejecuta una fase de calentamiento cuyos tiempos se descartan. Además, se registra por separado el tiempo de la primera época; en TensorFlow incluye el trazado de la función con `tf.function`.
-- **Transferencia de datos:** cuánto tarda la copia de `X` e `y` hacia el dispositivo, con la sincronización necesaria para asegurar que terminó.
-- **Precisión del modelo:** al final de las 200 épocas se calculan el MSE y el coeficiente de determinación R², que indica qué tan bien explica el modelo la variación de los valores reales (más cerca de 1 es mejor).
-- **Sincronización:** en cada época se espera a que el dispositivo termine antes de continuar. En TensorFlow se usa `.numpy()` para forzar esa espera.
-
-## Equipo y entorno de pruebas
-
-| Componente | Características |
-|---|---|
-| Procesador (CPU) | Intel Core i7-6600U, 2 núcleos y 4 hilos |
-| Memoria RAM | 16 GB |
-| GPU | Intel HD Graphics 520 integrada |
-| Sistema operativo | Windows 10 |
-| Navegador | Microsoft Edge, con WebGPU sobre D3D12 |
-
-**Nota sobre TensorFlow en Windows:** TensorFlow ejecutado de forma nativa en Windows trabaja solo con la CPU. Por eso, el baseline de Python corresponde a una ejecución en CPU y no debe interpretarse como una medición de TensorFlow con GPU.
-
-## Archivos principales del proyecto
-
-```text
-main.py                              Benchmark de Python: datos, NumPy, TensorFlow y gráfica
-requirements.txt                     Dependencias con versiones fijas
-resultados_Laptop_i7-6600U.csv       Resultados medidos del baseline de Python
-tiempo_por_epoca.png                 Gráfica del tiempo por época
-```
